@@ -93,7 +93,7 @@ Workflow [tracker.yml](.github/workflows/tracker.yml) запускается т�
 
 3. **cron-job.org** → Create cronjob:
    - URL: `https://api.github.com/repos/<owner>/<repo>/actions/workflows/tracker.yml/dispatches`
-   - Schedule: каждые 20 минут
+   - Schedule: каждые 10 минут
    - Advanced → Request method: `POST`
    - Headers:
      - `Accept: application/vnd.github+json`
