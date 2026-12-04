@@ -14,6 +14,9 @@ concurrency:
   group: tracker
   cancel-in-progress: false
 
+env:
+  TZ: Asia/Tashkent # время в логах и «сегодня» для пропуска прошедших поездок
+
 jobs:
   check:
     runs-on: ubuntu-latest
