@@ -1,0 +1,13 @@
+{
+  "lang": "ru",
+  "trips": [
+    {
+      "from": "toshkent",
+      "to": "nukus",
+      "date": "2026-12-26",
+      "trains": [],
+      "car_types": [],
+      "min_seats": 1
+    }
+  ]
+}

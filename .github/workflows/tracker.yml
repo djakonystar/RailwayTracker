@@ -1,0 +1,45 @@
+# Проверка мест на поезда. Запускается извне (cron-job.org) через workflow_dispatch,
+# без встроенного schedule: тот запаздывает, пропускает запуски и отключается
+# в публичном репозитории после 60 дней без активности.
+name: tracker
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write # чтобы сохранить state/ коммитом
+
+# Два запуска одновременно не идут: следующий ждёт, лишние в очереди отбрасываются.
+concurrency:
+  group: tracker
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Проверить места
+        run: python3 tracker.py --config trips.json
+
+      # Состояние сохраняем, даже если часть поездок не проверилась.
+      - name: Сохранить состояние
+        if: success() || failure()
+        run: |
+          git add state/
+          if git diff --cached --quiet; then
+            echo "Состояние не изменилось"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898133+github-actions[bot]@users.noreply.github.com"
+          git commit -m "state: обновление $(date -u +'%Y-%m-%d %H:%M') UTC"
+          # Если за время запуска в main что-то запушили (например, правку trips.json)
+          for i in 1 2 3; do
+            git pull --rebase --quiet && git push --quiet && exit 0
+            sleep 3
+          done
+          echo "Не удалось запушить состояние" >&2
+          exit 1
