@@ -31,7 +31,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 API_URL = "https://eticket.uzrailpass.uz/api/v3/handbook/trains/list"
-SITE_URL = "https://eticket.uzrailpass.uz/ru/home"
 
 # Коды станций, проверенные на сайте. Остальные можно передать числом.
 STATIONS = {
@@ -115,9 +114,8 @@ def send_ntfy(server: str, topic: str, title: str, text: str) -> None:
         "message": text,
         "priority": 5,  # max: с «Keep alerting» звонит, пока не смахнёшь
         "tags": ["rotating_light"],
-        # Без "click": нажатие на пуш открывает приложение ntfy, и это гасит звон.
-        # С "click" открывался сайт, а тревога продолжала звенеть.
-        "actions": [{"action": "view", "label": "Купить билет", "url": SITE_URL, "clear": True}],
+        # Ни "click", ни кнопок: нажатие на пуш открывает приложение ntfy, и это гасит звон.
+        # С "click" открывался сайт, а тревога звенела дальше; с кнопкой "view" пуш не приходил вовсе.
     })
 
 
