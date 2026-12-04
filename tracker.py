@@ -4,21 +4,24 @@
 Опрашивает POST /api/v3/handbook/trains/list и сообщает, когда у отслеживаемых
 поездов меняется наличие мест. Только стандартная библиотека, Python 3.9+.
 
-Два режима:
+Куда идут уведомления (каналы включаются переменными окружения):
+  всегда          — stdout (лог Actions)
+  Telegram        — все изменения с подробностями: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+  ntfy            — тревога только когда появились места: NTFY_TOPIC (и NTFY_SERVER, по умолчанию https://ntfy.sh)
+Если доставка не удалась, состояние поездки не сохраняется и уведомление повторится в следующий запуск.
 
-1. Конфиг (для GitHub Actions): все поездки из trips.json, один проход, выход.
-    python3 tracker.py --config trips.json
-
-2. Одна поездка из командной строки (для запуска у себя):
-    python3 tracker.py --from toshkent --to nukus --date 2026-12-26
-    python3 tracker.py --from 2900000 --to 2900970 --date 26.12.2026 --train 054Ф --car-type купе
-    python3 tracker.py --from toshkent --to nukus --date 2026-12-26 --once
+Режимы:
+    python3 tracker.py --config trips.json                     # все поездки из конфига, один проход
+    python3 tracker.py --from toshkent --to nukus --date 2026-12-26 [--once]
+    python3 tracker.py --test-alert                            # тестовое сообщение в Telegram и тревога в ntfy
+    python3 tracker.py --telegram-chats                        # показать chat_id тех, кто написал боту
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import json
+import os
 import random
 import sys
 import time
@@ -28,6 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 API_URL = "https://eticket.uzrailpass.uz/api/v3/handbook/trains/list"
+SITE_URL = "https://eticket.uzrailpass.uz/ru/home"
 
 # Коды станций, проверенные на сайте. Остальные можно передать числом.
 STATIONS = {
@@ -39,15 +43,13 @@ STATIONS = {
 }
 
 MIN_INTERVAL = 60  # не чаще раза в минуту: лимиты API неизвестны
+
+
+class DeliveryError(RuntimeError):
+    """Не удалось доставить уведомление хотя бы в один настроенный канал."""
+
+
 FETCH_ERRORS = (urllib.error.URLError, TimeoutError, OSError, ValueError, RuntimeError)
-
-
-# ---------- уведомления ----------
-
-def notify(text: str) -> None:
-    """Единая точка вывода уведомлений. Сюда позже добавится отправка в Telegram."""
-    stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{stamp}] {text}", flush=True)
 
 
 def log(text: str) -> None:
@@ -56,25 +58,109 @@ def log(text: str) -> None:
     print(f"[{stamp}] {text}", file=sys.stderr, flush=True)
 
 
-# ---------- API ----------
+# ---------- HTTP ----------
 
-def fetch_trains(dep: str, arv: str, date: dt.date, lang: str, timeout: float = 20) -> list[dict]:
-    body = json.dumps({
+def post_json(url: str, data: dict, headers: dict | None = None, timeout: float = 20) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(data).encode(), method="POST", headers={
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        **(headers or {}),
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    return json.loads(raw) if raw else {}
+
+
+def http_error_text(e: Exception) -> str:
+    """Текст ошибки без URL (в URL Telegram лежит токен бота)."""
+    if isinstance(e, urllib.error.HTTPError):
+        detail = ""
+        try:
+            detail = json.loads(e.read() or b"{}").get("description") or ""
+        except (ValueError, OSError):
+            pass
+        return f"HTTP {e.code}{': ' + detail if detail else ''}"
+    if isinstance(e, urllib.error.URLError):
+        return f"сеть: {e.reason}"
+    return str(e)
+
+
+# ---------- уведомления ----------
+
+@dataclass
+class Event:
+    text: str
+    alarm: bool = False  # будить: появились места
+
+
+def env(name: str) -> str:
+    return (os.environ.get(name) or "").strip()
+
+
+def send_telegram(token: str, chat_id: str, text: str) -> None:
+    resp = post_json(f"https://api.telegram.org/bot{token}/sendMessage", {
+        "chat_id": chat_id,
+        "text": text[:4096],
+        "disable_web_page_preview": True,
+    })
+    if not resp.get("ok"):
+        raise DeliveryError(f"Telegram: {resp.get('description', resp)}")
+
+
+def send_ntfy(server: str, topic: str, title: str, text: str) -> None:
+    # JSON-публикация: в HTTP-заголовках (Title) кириллица не проходит
+    post_json(server.rstrip("/"), {
+        "topic": topic,
+        "title": title,
+        "message": text,
+        "priority": 5,  # max: с «Keep alerting» звонит, пока не смахнёшь
+        "tags": ["rotating_light"],
+        "click": SITE_URL,
+    })
+
+
+def deliver(title: str, events: list[Event]) -> None:
+    """Лог + Telegram (всё) + ntfy (только тревоги). DeliveryError, если какой-то канал не сработал."""
+    body = "\n".join(e.text for e in events)
+    stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{stamp}] {title}\n{body}", flush=True)
+
+    failures = []
+    tg_token, tg_chat = env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")
+    if tg_token and tg_chat:
+        try:
+            send_telegram(tg_token, tg_chat, f"{title}\n{body}")
+        except (urllib.error.URLError, OSError, ValueError, DeliveryError) as e:
+            failures.append(f"Telegram: {http_error_text(e)}")
+    elif tg_token or tg_chat:
+        log("Telegram не настроен до конца: нужны и TELEGRAM_BOT_TOKEN, и TELEGRAM_CHAT_ID")
+
+    alarms = [e.text for e in events if e.alarm]
+    topic = env("NTFY_TOPIC")
+    if alarms and topic:
+        try:
+            send_ntfy(env("NTFY_SERVER") or "https://ntfy.sh", topic, title, "\n".join(alarms))
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            failures.append(f"ntfy: {http_error_text(e)}")
+
+    if failures:
+        raise DeliveryError("; ".join(failures))
+
+
+# ---------- API поиска ----------
+
+def fetch_trains(dep: str, arv: str, date: dt.date, lang: str) -> list[dict]:
+    payload = post_json(API_URL, {
         "directions": {"forward": {
             "date": date.isoformat(),
             "depStationCode": dep,
             "arvStationCode": arv,
         }},
         "routeType": "INTERCITY",
-    }).encode()
-    req = urllib.request.Request(API_URL, data=body, method="POST", headers={
-        "Content-Type": "application/json",
-        "Accept": "application/json",
+    }, headers={
         "Accept-Language": lang,  # обязателен, без него API отвечает 400
         "device-type": "BROWSER",
     })
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        payload = json.load(resp)
     if payload.get("error"):
         raise RuntimeError(f"API вернул ошибку: {payload['error']}")
     return (((payload.get("data") or {}).get("directions") or {}).get("forward") or {}).get("trains") or []
@@ -150,27 +236,31 @@ def fmt_cars(cars: dict) -> str:
     return "; ".join(parts)
 
 
-def diff(old: dict | None, new: dict, min_seats: int) -> list[str]:
-    """Сообщения о существенных изменениях между снимками."""
+def diff(old: dict | None, new: dict, min_seats: int) -> list[Event]:
+    """События между снимками. alarm=True — места стало достаточно (в т.ч. при первом запуске)."""
     if old is None:
         if not new:
-            return ["Подходящих поездов на эту дату нет."]
-        return ["Текущее состояние:"] + [f"  {e['title']} — {fmt_cars(e['cars'])}" for e in new.values()]
+            return [Event("Подходящих поездов на эту дату нет.")]
+        events = [Event("Текущее состояние:")]
+        for e in new.values():
+            has = total_free(e) >= min_seats
+            events.append(Event(f"{'✅ ' if has else '  '}{e['title']} — {fmt_cars(e['cars'])}", alarm=has))
+        return events
 
-    msgs = []
+    events = []
     for key, e in new.items():
         before, now = total_free(old.get(key)), total_free(e)
         if key not in old:
-            msgs.append(f"🆕 Новый поезд: {e['title']} — {fmt_cars(e['cars'])}")
+            events.append(Event(f"🆕 Новый поезд: {e['title']} — {fmt_cars(e['cars'])}", alarm=now >= min_seats))
         elif before < min_seats <= now:
-            msgs.append(f"✅ Появились места: {e['title']} — {fmt_cars(e['cars'])}")
+            events.append(Event(f"✅ Появились места: {e['title']} — {fmt_cars(e['cars'])}", alarm=True))
         elif now < min_seats <= before:
-            msgs.append(f"❌ Места закончились: {e['title']}")
+            events.append(Event(f"❌ Места закончились: {e['title']}"))
         elif now >= min_seats and e["cars"] != old[key]["cars"]:
-            msgs.append(f"🔄 Изменилось: {e['title']} — {fmt_cars(e['cars'])}")
+            events.append(Event(f"🔄 Изменилось: {e['title']} — {fmt_cars(e['cars'])}"))
     for key in old.keys() - new.keys():
-        msgs.append(f"⚠️ Поезд пропал из выдачи: {old[key]['title']}")
-    return msgs
+        events.append(Event(f"⚠️ Поезд пропал из выдачи: {old[key]['title']}"))
+    return events
 
 
 # ---------- состояние между запусками ----------
@@ -192,14 +282,13 @@ def save_state(path: Path, snap: dict) -> None:
     tmp.replace(path)
 
 
-def check_trip(trip: Trip, state_path: Path, lang: str, prefix: str = "") -> None:
-    """Один опрос одной поездки: запрос, сравнение с прошлым состоянием, уведомления."""
+def check_trip(trip: Trip, state_path: Path, lang: str) -> None:
+    """Один опрос одной поездки. Состояние сохраняется только после успешной доставки."""
     trains = fetch_trains(trip.dep, trip.arv, trip.date, lang)
     snap = snapshot(trains, trip)
-    old = load_state(state_path)
-    msgs = diff(old, snap, trip.min_seats)
-    if msgs:
-        notify(prefix + "\n".join(msgs))
+    events = diff(load_state(state_path), snap, trip.min_seats)
+    if events:
+        deliver(f"🚆 {trip.label}", events)
     save_state(state_path, snap)
 
 
@@ -260,7 +349,7 @@ def load_config(path: Path) -> tuple[list[Trip], str]:
 # ---------- режимы запуска ----------
 
 def run_config(path: Path, state_dir: Path) -> int:
-    """Один проход по всем поездкам из конфига. Код 1, если хоть одна не проверилась."""
+    """Один проход по всем поездкам из конфига. Код 1, если хоть одна не проверилась или не доставилась."""
     try:
         trips, lang = load_config(path)
     except (OSError, ValueError, KeyError) as e:
@@ -281,10 +370,13 @@ def run_config(path: Path, state_dir: Path) -> int:
         if i:
             time.sleep(2)  # не дёргать API пачкой
         try:
-            check_trip(trip, state_dir / f"{trip.slug}.json", lang, prefix=f"🚆 {trip.label}\n")
+            check_trip(trip, state_dir / f"{trip.slug}.json", lang)
+        except DeliveryError as e:
+            failed += 1
+            log(f"ОШИБКА доставки, состояние не сохранено, повторю в следующий раз: {trip.label}: {e}")
         except FETCH_ERRORS as e:
             failed += 1
-            log(f"ОШИБКА: {trip.label}: {e}")
+            log(f"ОШИБКА: {trip.label}: {http_error_text(e)}")
     return 1 if failed else 0
 
 
@@ -299,14 +391,14 @@ def run_single(a: argparse.Namespace) -> int:
     errors_in_row = 0
     while True:
         if trip.date < dt.date.today():
-            notify(f"Дата {trip.date:%d.%m.%Y} прошла, отслеживание завершено.")
+            log(f"Дата {trip.date:%d.%m.%Y} прошла, отслеживание завершено.")
             return 0
         try:
             check_trip(trip, state_path, a.lang)
             errors_in_row = 0
         except FETCH_ERRORS as e:
             errors_in_row += 1
-            log(f"ОШИБКА: запрос не удался ({errors_in_row} подряд): {e}")
+            log(f"ОШИБКА ({errors_in_row} подряд): {http_error_text(e)}")
             if a.once:
                 return 1
             # при сбоях ждём дольше, но не больше часа
@@ -317,11 +409,56 @@ def run_single(a: argparse.Namespace) -> int:
         time.sleep(interval + random.uniform(0, interval * 0.1))
 
 
+def run_test_alert() -> int:
+    """Проверка каналов: сообщение в Telegram и тревога в ntfy с тем же приоритетом, что и настоящая."""
+    configured = [name for name, ok in (
+        ("Telegram", env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID")),
+        ("ntfy", env("NTFY_TOPIC")),
+    ) if ok]
+    if not configured:
+        log("ни один канал не настроен: задайте TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID и/или NTFY_TOPIC")
+        return 2
+    try:
+        deliver("🚆 Тест RailwayTracker", [Event("✅ Тестовая тревога: так будет выглядеть «Появились места».", alarm=True)])
+    except DeliveryError as e:
+        log(f"ОШИБКА: {e}")
+        return 1
+    log(f"отправлено: {', '.join(configured)}")
+    return 0
+
+
+def run_telegram_chats() -> int:
+    """Показывает chat_id тех, кто недавно писал боту (getUpdates)."""
+    token = env("TELEGRAM_BOT_TOKEN")
+    if not token:
+        log("задайте TELEGRAM_BOT_TOKEN")
+        return 2
+    try:
+        resp = post_json(f"https://api.telegram.org/bot{token}/getUpdates", {})
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        log(f"ОШИБКА: {http_error_text(e)}")
+        return 1
+    chats = {}
+    for u in resp.get("result") or []:
+        chat = (u.get("message") or u.get("my_chat_member") or {}).get("chat") or {}
+        if chat.get("id"):
+            chats[chat["id"]] = " ".join(filter(None, [chat.get("first_name"), chat.get("last_name"),
+                                                        chat.get("title"), chat.get("username") and "@" + chat["username"]]))
+    if not chats:
+        log("сообщений нет: напишите боту /start и повторите")
+        return 1
+    for cid, name in chats.items():
+        print(f"{cid}\t{name}")
+    return 0
+
+
 def main() -> int:
     here = Path(__file__).resolve().parent
     p = argparse.ArgumentParser(description="Трекер свободных мест на поезда УТЙ")
     p.add_argument("--config", type=Path, help="файл с поездками (trips.json): один проход и выход")
     p.add_argument("--state-dir", type=Path, default=here / "state", help="папка для файлов состояния")
+    p.add_argument("--test-alert", action="store_true", help="отправить тестовое уведомление во все каналы")
+    p.add_argument("--telegram-chats", action="store_true", help="показать chat_id тех, кто написал боту")
     g = p.add_argument_group("одна поездка (без --config)")
     g.add_argument("--from", dest="dep", type=argtype(parse_station), help="станция отправления: код или имя")
     g.add_argument("--to", dest="arv", type=argtype(parse_station), help="станция прибытия: код или имя")
@@ -336,10 +473,14 @@ def main() -> int:
     g.add_argument("--state", type=Path, help="файл состояния (вместо --state-dir)")
     a = p.parse_args()
 
+    if a.test_alert:
+        return run_test_alert()
+    if a.telegram_chats:
+        return run_telegram_chats()
     if a.config:
         return run_config(a.config, a.state_dir)
     if not (a.dep and a.arv and a.date):
-        p.error("нужен --config или все три: --from, --to, --date")
+        p.error("нужен --config, --test-alert, --telegram-chats или все три: --from, --to, --date")
     return run_single(a)
 
 

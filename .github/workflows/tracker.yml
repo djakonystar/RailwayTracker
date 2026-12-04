@@ -5,6 +5,11 @@ name: tracker
 
 on:
   workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Только отправить тестовое уведомление (Telegram + тревога ntfy)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write # чтобы сохранить state/ коммитом
@@ -21,15 +26,25 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
     steps:
       - uses: actions/checkout@v5
 
+      - name: Тестовое уведомление
+        if: inputs.test_alert
+        run: python3 tracker.py --test-alert
+
       - name: Проверить места
+        if: ${{ !inputs.test_alert }}
         run: python3 tracker.py --config trips.json
 
-      # Состояние сохраняем, даже если часть поездок не проверилась.
+      # Состояние сохраняем, даже если часть поездок не проверилась
+      # (у недоставленных поездок оно не меняется, уведомление повторится).
       - name: Сохранить состояние
-        if: success() || failure()
+        if: ${{ !inputs.test_alert && (success() || failure()) }}
         run: |
           git add state/
           if git diff --cached --quiet; then
