@@ -8,6 +8,14 @@
       "trains": [],
       "car_types": [],
       "min_seats": 1
+    },
+    {
+      "from": "toshkent",
+      "to": "nukus",
+      "date": "2026-12-27",
+      "trains": [],
+      "car_types": [],
+      "min_seats": 1
     }
   ]
 }
