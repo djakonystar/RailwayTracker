@@ -115,7 +115,9 @@ def send_ntfy(server: str, topic: str, title: str, text: str) -> None:
         "message": text,
         "priority": 5,  # max: с «Keep alerting» звонит, пока не смахнёшь
         "tags": ["rotating_light"],
-        "click": SITE_URL,
+        # Без "click": нажатие на пуш открывает приложение ntfy, и это гасит звон.
+        # С "click" открывался сайт, а тревога продолжала звенеть.
+        "actions": [{"action": "view", "label": "Купить билет", "url": SITE_URL, "clear": True}],
     })
 
 
