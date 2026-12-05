@@ -48,6 +48,10 @@ class DeliveryError(RuntimeError):
     """Не удалось доставить уведомление хотя бы в один настроенный канал."""
 
 
+class Maintenance(RuntimeError):
+    """Технический перерыв на сайте (ежедневно около 02:10–02:45): API отвечает 424. Не ошибка."""
+
+
 FETCH_ERRORS = (urllib.error.URLError, TimeoutError, OSError, ValueError, RuntimeError)
 
 
@@ -150,17 +154,28 @@ def deliver(title: str, events: list[Event]) -> None:
 # ---------- API поиска ----------
 
 def fetch_trains(dep: str, arv: str, date: dt.date, lang: str) -> list[dict]:
-    payload = post_json(API_URL, {
-        "directions": {"forward": {
-            "date": date.isoformat(),
-            "depStationCode": dep,
-            "arvStationCode": arv,
-        }},
-        "routeType": "INTERCITY",
-    }, headers={
-        "Accept-Language": lang,  # обязателен, без него API отвечает 400
-        "device-type": "BROWSER",
-    })
+    try:
+        payload = post_json(API_URL, {
+            "directions": {"forward": {
+                "date": date.isoformat(),
+                "depStationCode": dep,
+                "arvStationCode": arv,
+            }},
+            "routeType": "INTERCITY",
+        }, headers={
+            "Accept-Language": lang,  # обязателен, без него API отвечает 400
+            "device-type": "BROWSER",
+        })
+    except urllib.error.HTTPError as e:
+        if e.code != 424:
+            raise
+        # {"messageRu":"Технический перерыв","startTime":"02:10","endTime":"02:45",...}
+        try:
+            body = json.loads(e.read() or b"{}")
+        except (ValueError, OSError):
+            body = {}
+        when = f" {body['startTime']}–{body['endTime']}" if body.get("startTime") and body.get("endTime") else ""
+        raise Maintenance(f"{body.get('messageRu') or 'технический перерыв'}{when}") from None
     if payload.get("error"):
         raise RuntimeError(f"API вернул ошибку: {payload['error']}")
     return (((payload.get("data") or {}).get("directions") or {}).get("forward") or {}).get("trains") or []
@@ -371,6 +386,10 @@ def run_config(path: Path, state_dir: Path) -> int:
             time.sleep(2)  # не дёргать API пачкой
         try:
             check_trip(trip, state_dir / f"{trip.slug}.json", lang)
+        except Maintenance as e:
+            # перерыв общий для всего сайта: остальные поездки не дёргаем, запуск не считаем упавшим
+            log(f"сайт на перерыве ({e}), проверю в следующий запуск")
+            break
         except DeliveryError as e:
             failed += 1
             log(f"ОШИБКА доставки, состояние не сохранено, повторю в следующий раз: {trip.label}: {e}")
@@ -396,6 +415,12 @@ def run_single(a: argparse.Namespace) -> int:
         try:
             check_trip(trip, state_path, a.lang)
             errors_in_row = 0
+        except Maintenance as e:
+            log(f"сайт на перерыве ({e}), проверю позже")
+            if a.once:
+                return 0
+            time.sleep(interval)
+            continue
         except FETCH_ERRORS as e:
             errors_in_row += 1
             log(f"ОШИБКА ({errors_in_row} подряд): {http_error_text(e)}")
