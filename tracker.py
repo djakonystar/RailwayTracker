@@ -94,6 +94,7 @@ def http_error_text(e: Exception) -> str:
 class Event:
     text: str
     alarm: bool = False  # будить: появились места
+    time: str = ""       # время отправления поезда (ЧЧ:ММ) для заголовка; пусто — событие не про поезд
 
 
 def env(name: str) -> str:
@@ -198,19 +199,29 @@ class Trip:
 
     @property
     def label(self) -> str:
+        return self.header()
+
+    def header(self, time: str = "") -> str:
+        """«Ташкент → Нукус, 26.12.2026 2️⃣3️⃣:1️⃣5️⃣, поезд …» — время поезда крупными цифрами сразу за датой."""
         names = {v: k.capitalize() for k, v in STATIONS.items() if not k.isascii()}
         extra = ""
         if self.trains:
             extra += f", поезд {', '.join(sorted(self.trains))}"
         if self.car_types:
             extra += f", вагон {', '.join(self.car_types)}"
-        return f"{names.get(self.dep, self.dep)} → {names.get(self.arv, self.arv)}, {self.date:%d.%m.%Y}{extra}"
+        when = f" {keycaps(time)}" if time else ""
+        return f"{names.get(self.dep, self.dep)} → {names.get(self.arv, self.arv)}, {self.date:%d.%m.%Y}{when}{extra}"
+
+
+def keycaps(text: str) -> str:
+    """'23:15' → '2️⃣3️⃣:1️⃣5️⃣'."""
+    return "".join(f"{c}️⃣" if c.isdigit() else c for c in text)
 
 
 # ---------- снимок наличия мест ----------
 
 def snapshot(trains: list[dict], trip: Trip) -> dict:
-    """{ключ поезда: {"title":…, "cars": {тип вагона: {"free": n, "price": сум}}}}.
+    """{ключ поезда: {"name", "times", "title", "cars": {тип вагона: {"free": n, "price": сум}}}}.
 
     trainId в ответе всегда null, поэтому ключ = номер + время отправления.
     """
@@ -229,9 +240,13 @@ def snapshot(trains: list[dict], trip: Trip) -> dict:
             # freeSeats внутри tariffs всегда 0, берём уровень вагона
             cars[ctype] = {"free": int(c.get("freeSeats") or 0), "price": min(prices) if prices else None}
         route = t.get("originRoute") or {}
+        name = f"{number} {t.get('brand', '')}".strip()
+        times = (f"{t.get('departureDate')} → {t.get('arrivalDate')}"
+                 f" ({route.get('depStationName', '')} → {route.get('arvStationName', '')})")
         snap[key] = {
-            "title": (f"{number} {t.get('brand', '')}: {t.get('departureDate')} → {t.get('arrivalDate')}"
-                      f" ({route.get('depStationName', '')} → {route.get('arvStationName', '')})"),
+            "name": name,
+            "times": times,
+            "title": f"{name}: {times}",  # одной строкой; в старых файлах состояния есть только оно
             "cars": cars,
         }
     return snap
@@ -242,39 +257,55 @@ def total_free(entry: dict | None) -> int:
 
 
 def fmt_cars(cars: dict) -> str:
+    """По строке на тип вагона."""
     if not cars:
-        return "мест нет"
-    parts = []
+        return "Мест нет"
+    lines = []
     for ctype, c in cars.items():
         price = ", от " + f"{c['price']:,}".replace(",", " ") + " сум" if c["price"] else ""
-        parts.append(f"{ctype}: {c['free']}{price}")
-    return "; ".join(parts)
+        lines.append(f"{ctype}: {c['free']}{price}")
+    return "\n".join(lines)
+
+
+def train_block(prefix: str, entry: dict, with_cars: bool = True) -> str:
+    """«✅ Появились места: 127Ф Пассажирский:» / время и маршрут / вагоны — каждое с новой строки."""
+    if "name" in entry:
+        head = f"{prefix} {entry['name']}:\n{entry['times']}"
+    else:  # запись из старого файла состояния
+        head = f"{prefix} {entry['title']}"
+    return f"{head}\n{fmt_cars(entry['cars'])}" if with_cars else head
+
+
+def dep_time(key: str) -> str:
+    """Ключ «127Ф 26.12.2026 23:15» → «23:15»."""
+    last = key.rsplit(" ", 1)[-1]
+    return last if ":" in last else ""
 
 
 def diff(old: dict | None, new: dict, min_seats: int) -> list[Event]:
-    """События между снимками. alarm=True — места стало достаточно (в т.ч. при первом запуске)."""
+    """События по поездам. alarm=True — места стало достаточно (в т.ч. при первом запуске)."""
     if old is None:
         if not new:
             return [Event("Подходящих поездов на эту дату нет.")]
-        events = [Event("Текущее состояние:")]
-        for e in new.values():
+        events = []
+        for key, e in new.items():
             has = total_free(e) >= min_seats
-            events.append(Event(f"{'✅ ' if has else '  '}{e['title']} — {fmt_cars(e['cars'])}", alarm=has))
+            events.append(Event(train_block("✅ Есть места:" if has else "📋 Сейчас:", e), alarm=has, time=dep_time(key)))
         return events
 
     events = []
     for key, e in new.items():
-        before, now = total_free(old.get(key)), total_free(e)
+        before, now, t = total_free(old.get(key)), total_free(e), dep_time(key)
         if key not in old:
-            events.append(Event(f"🆕 Новый поезд: {e['title']} — {fmt_cars(e['cars'])}", alarm=now >= min_seats))
+            events.append(Event(train_block("🆕 Новый поезд:", e), alarm=now >= min_seats, time=t))
         elif before < min_seats <= now:
-            events.append(Event(f"✅ Появились места: {e['title']} — {fmt_cars(e['cars'])}", alarm=True))
+            events.append(Event(train_block("✅ Появились места:", e), alarm=True, time=t))
         elif now < min_seats <= before:
-            events.append(Event(f"❌ Места закончились: {e['title']}"))
+            events.append(Event(train_block("❌ Места закончились:", e, with_cars=False), time=t))
         elif now >= min_seats and e["cars"] != old[key]["cars"]:
-            events.append(Event(f"🔄 Изменилось: {e['title']} — {fmt_cars(e['cars'])}"))
+            events.append(Event(train_block("🔄 Изменилось:", e), time=t))
     for key in old.keys() - new.keys():
-        events.append(Event(f"⚠️ Поезд пропал из выдачи: {old[key]['title']}"))
+        events.append(Event(train_block("⚠️ Поезд пропал из выдачи:", old[key], with_cars=False), time=dep_time(key)))
     return events
 
 
@@ -301,9 +332,15 @@ def check_trip(trip: Trip, state_path: Path, lang: str) -> None:
     """Один опрос одной поездки. Состояние сохраняется только после успешной доставки."""
     trains = fetch_trains(trip.dep, trip.arv, trip.date, lang)
     snap = snapshot(trains, trip)
-    events = diff(load_state(state_path), snap, trip.min_seats)
-    if events:
-        deliver(f"🚆 {trip.label}", events)
+    # по сообщению на поезд, со временем отправления в заголовке
+    failures = []
+    for event in diff(load_state(state_path), snap, trip.min_seats):
+        try:
+            deliver(f"🚆 {trip.header(event.time)}", [event])
+        except DeliveryError as e:
+            failures.append(str(e))
+    if failures:
+        raise DeliveryError("; ".join(failures))
     save_state(state_path, snap)
 
 
@@ -444,7 +481,13 @@ def run_test_alert() -> int:
         log("ни один канал не настроен: задайте TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID и/или NTFY_TOPIC")
         return 2
     try:
-        deliver("🚆 Тест RailwayTracker", [Event("✅ Тестовая тревога: так будет выглядеть «Появились места».", alarm=True)])
+        sample = {
+            "name": "000Ф Тестовый",
+            "times": "26.12.2026 23:15 → 27.12.2026 16:46 (Андижан 1 → Кунград)",
+            "cars": {"Плацкартный": {"free": 1, "price": 258610}, "Купе": {"free": 2, "price": 370489}},
+        }
+        deliver("🚆 ТЕСТ · Ташкент → Нукус, 26.12.2026 " + keycaps("23:15"),
+                [Event(train_block("✅ Появились места:", sample), alarm=True)])
     except DeliveryError as e:
         log(f"ОШИБКА: {e}")
         return 1
